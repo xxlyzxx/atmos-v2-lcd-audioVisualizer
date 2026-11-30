@@ -69,6 +69,15 @@ DECAY_PRESETS = [
     (36.0, "极速回弹 (36)"),
 ]
 
+SILENCE_OFF_PRESETS = [
+    (0.0, "关闭 (常亮)"),
+    (3.0, "3 秒后熄屏"),
+    (5.0, "5 秒后熄屏"),
+    (10.0, "10 秒后熄屏"),
+    (30.0, "30 秒后熄屏"),
+    (60.0, "60 秒后熄屏"),
+]
+
 
 class AtmosTrayApp:
     """Win32 system tray icon with dynamic right-click menu for ATMOS V2-LCD."""
@@ -116,13 +125,15 @@ class AtmosTrayApp:
 
     def _current_icon_and_tip(self) -> tuple[int, str]:
         st = self.controller.get_status()
-        is_running = st["connected"] and st["enabled"]
+        is_running = st["connected"] and st["enabled"] and not st["asleep"]
         hicon = self._hicon_active if is_running else self._hicon_paused
 
         if not st["connected"]:
             state_txt = "未连接"
         elif not st["enabled"]:
             state_txt = "已暂停"
+        elif st["asleep"]:
+            state_txt = "静音熄屏"
         else:
             state_txt = f"亮度 {st['brightness']}%"
 
@@ -191,6 +202,8 @@ class AtmosTrayApp:
             hdr = "ATMOS V2-LCD · 未连接 (重连中)"
         elif not st["enabled"]:
             hdr = "ATMOS V2-LCD · 已暂停"
+        elif st["asleep"]:
+            hdr = "ATMOS V2-LCD · 静音熄屏中"
         elif st["fps"] >= 1.0:
             hdr = f"ATMOS V2-LCD · 运行中 ({st['fps']:.0f} fps)"
         else:
@@ -305,6 +318,19 @@ class AtmosTrayApp:
             )
         d_disp = f"{cur_d:.1f}".rstrip("0").rstrip(".")
         win32gui.AppendMenu(menu, win32con.MF_POPUP, d_menu, f"衰减速率 ({d_disp})")
+
+        # 6c. Auto screen-off on silence submenu
+        so_menu = win32gui.CreatePopupMenu()
+        cur_so = st["silence_off_sec"]
+        for sval, label in SILENCE_OFF_PRESETS:
+            add_item(
+                so_menu,
+                label,
+                action=lambda s=sval: self.controller.set_silence_off(s),
+                checked=(abs(cur_so - sval) < 0.25),
+            )
+        so_disp = "关" if cur_so <= 0 else f"{int(round(cur_so))}秒"
+        win32gui.AppendMenu(menu, win32con.MF_POPUP, so_menu, f"无音乐熄屏 ({so_disp})")
 
         # 7. Audio source submenu
         a_menu = win32gui.CreatePopupMenu()

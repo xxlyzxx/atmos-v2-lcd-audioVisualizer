@@ -28,6 +28,7 @@ class AppConfig:
     gain: float = 1.0
     decay: float = 14.0
     sharpness: float = 1.3
+    silence_off_sec: float = 5.0
     auto_switch: bool = True
     device_name: Optional[str] = None
     enabled: bool = True
@@ -42,6 +43,7 @@ class AppConfig:
         self.gain = round(max(0.1, min(10.0, float(self.gain))), 2)
         self.decay = round(max(1.0, min(40.0, float(self.decay))), 1)
         self.sharpness = round(max(0.5, min(4.0, float(self.sharpness))), 2)
+        self.silence_off_sec = round(max(0.0, min(600.0, float(self.silence_off_sec))), 1)
         self.auto_switch = bool(self.auto_switch)
         self.enabled = bool(self.enabled)
         return self
@@ -61,6 +63,7 @@ def load_config(path: Path = CONFIG_PATH) -> AppConfig:
             gain=raw.get("gain", 1.0),
             decay=raw.get("decay", 14.0),
             sharpness=raw.get("sharpness", 1.3),
+            silence_off_sec=raw.get("silence_off_sec", 5.0),
             auto_switch=raw.get("auto_switch", True),
             device_name=raw.get("device_name", None),
             enabled=raw.get("enabled", True),

@@ -17,6 +17,25 @@ from audio_spectrum import AudioSpectrumCapture, list_loopback_devices
 
 SCREEN_SIZE = 480
 CENTER_Y = SCREEN_SIZE // 2
+_BLACK_JPEG_CACHE: Optional[bytes] = None
+
+
+def render_black_frame(jpeg_quality: int = 80) -> bytes:
+    """Return a cached 480x480 pure-black baseline JPEG frame."""
+    global _BLACK_JPEG_CACHE
+    if _BLACK_JPEG_CACHE is None:
+        img = Image.new("RGB", (SCREEN_SIZE, SCREEN_SIZE), (0, 0, 0))
+        buf = io.BytesIO()
+        img.save(
+            buf,
+            format="JPEG",
+            quality=jpeg_quality,
+            subsampling=2,
+            progressive=False,
+            optimize=False,
+        )
+        _BLACK_JPEG_CACHE = buf.getvalue()
+    return _BLACK_JPEG_CACHE
 
 
 def render_frame(

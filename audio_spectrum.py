@@ -227,6 +227,8 @@ class AudioSpectrumCapture:
         self._lock = threading.Lock()
         self._stream_lock = threading.Lock()
         self._last_callback_ts = 0.0
+        self._last_sound_ts = 0.0
+        self._sound_threshold = 2e-4
 
         self._window = np.hanning(self.fft_size).astype(np.float32)
         self._window_sum = float(np.sum(self._window))
@@ -268,13 +270,17 @@ class AudioSpectrumCapture:
                 samples = samples.reshape(-1, channels).mean(axis=1)
 
             n = len(samples)
+            peak = float(np.max(np.abs(samples))) if n > 0 else 0.0
+            now_cb = time.monotonic()
             with self._lock:
                 if n >= self.fft_size:
                     self._ring[:] = samples[-self.fft_size :]
                 elif n > 0:
                     self._ring[:-n] = self._ring[n:]
                     self._ring[-n:] = samples
-                self._last_callback_ts = time.monotonic()
+                self._last_callback_ts = now_cb
+                if peak >= self._sound_threshold:
+                    self._last_sound_ts = now_cb
             return (None, pyaudio.paContinue)
 
         return _callback
@@ -481,6 +487,14 @@ class AudioSpectrumCapture:
         )
         self._levels[self._levels < 0.004] = 0.0
         return self._levels.copy()
+
+    def has_recent_sound(self, within_sec: float = 0.2) -> bool:
+        """Return True if audible audio samples arrived within the last `within_sec` seconds."""
+        with self._lock:
+            last_sound = self._last_sound_ts
+        if last_sound <= 0.0:
+            return False
+        return (time.monotonic() - last_sound) <= within_sec
 
     def close(self) -> None:
         self._stop_event.set()

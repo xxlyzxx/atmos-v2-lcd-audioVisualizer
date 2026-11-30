@@ -1,0 +1,4 @@
+numpy>=1.24
+pillow>=10.0
+PyAudioWPatch>=0.2.12
+pywin32>=306

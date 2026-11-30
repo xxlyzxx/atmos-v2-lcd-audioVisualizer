@@ -7,10 +7,12 @@ import threading
 import time
 from typing import Callable, Optional
 
+import numpy as np
+
 from atmos_hid import AtmosLCD, KEEPALIVE_INTERVAL
 from audio_spectrum import AudioSpectrumCapture, list_loopback_devices
 from config import AppConfig, load_config, save_config
-from visualizer import render_frame
+from visualizer import render_black_frame, render_frame
 
 
 class VisualizerController:
@@ -32,9 +34,11 @@ class VisualizerController:
         # Pending commands processed exclusively on the worker thread
         self._pending_brightness: Optional[int] = self._cfg.brightness
         self._pending_audio_reconfig: bool = False
+        self._user_wake_ts: float = time.monotonic()
 
         # Live runtime telemetry for tray menu & tooltip
         self._connected: bool = False
+        self._screen_asleep: bool = False
         self._audio_device_label: str = "初始化中..."
         self._actual_fps: float = 0.0
         self._last_error: Optional[str] = None
@@ -56,12 +60,14 @@ class VisualizerController:
             return {
                 "connected": self._connected,
                 "enabled": self._cfg.enabled,
+                "asleep": self._screen_asleep,
                 "brightness": self._cfg.brightness,
                 "style": self._cfg.style,
                 "rotate": self._cfg.rotate,
                 "gain": self._cfg.gain,
                 "decay": self._cfg.decay,
                 "sharpness": self._cfg.sharpness,
+                "silence_off_sec": self._cfg.silence_off_sec,
                 "auto_switch": self._cfg.auto_switch,
                 "device_name": self._cfg.device_name,
                 "audio_device": self._audio_device_label,
@@ -82,6 +88,7 @@ class VisualizerController:
     def set_enabled(self, enabled: bool) -> None:
         with self._lock:
             self._cfg.enabled = bool(enabled)
+            self._user_wake_ts = time.monotonic()
             save_config(self._cfg)
         self._wake_event.set()
         self._notify()
@@ -91,6 +98,7 @@ class VisualizerController:
         with self._lock:
             self._cfg.brightness = val
             self._pending_brightness = val
+            self._user_wake_ts = time.monotonic()
             save_config(self._cfg)
         self._wake_event.set()
         self._notify()
@@ -100,28 +108,45 @@ class VisualizerController:
             return
         with self._lock:
             self._cfg.style = style
+            self._user_wake_ts = time.monotonic()
             save_config(self._cfg)
+        self._wake_event.set()
         self._notify()
 
     def set_rotate(self, degree: int) -> None:
         deg = int(degree) % 360
         with self._lock:
             self._cfg.rotate = deg
+            self._user_wake_ts = time.monotonic()
             save_config(self._cfg)
+        self._wake_event.set()
         self._notify()
 
     def set_gain(self, gain: float) -> None:
         g = round(max(0.1, min(10.0, float(gain))), 2)
         with self._lock:
             self._cfg.gain = g
+            self._user_wake_ts = time.monotonic()
             save_config(self._cfg)
+        self._wake_event.set()
         self._notify()
 
     def set_decay(self, decay: float) -> None:
         d = round(max(1.0, min(40.0, float(decay))), 1)
         with self._lock:
             self._cfg.decay = d
+            self._user_wake_ts = time.monotonic()
             save_config(self._cfg)
+        self._wake_event.set()
+        self._notify()
+
+    def set_silence_off(self, seconds: float) -> None:
+        sec = round(max(0.0, min(600.0, float(seconds))), 1)
+        with self._lock:
+            self._cfg.silence_off_sec = sec
+            self._user_wake_ts = time.monotonic()
+            save_config(self._cfg)
+        self._wake_event.set()
         self._notify()
 
     def set_audio_source(self, auto_switch: bool, device_name: Optional[str] = None) -> None:
@@ -186,6 +211,7 @@ class VisualizerController:
         audio: Optional[AudioSpectrumCapture] = None
         lcd: Optional[AtmosLCD] = None
         realtime_active = False
+        screen_asleep = False
 
         try:
             audio = self._open_audio()
@@ -224,14 +250,17 @@ class VisualizerController:
                     try:
                         lcd = AtmosLCD()
                         lcd.get_params()
+                        screen_asleep = False
                         with self._lock:
                             self._connected = True
+                            self._screen_asleep = False
                             self._last_error = None
                             self._pending_brightness = self._cfg.brightness
                         self._notify()
                     except Exception as exc:
                         with self._lock:
                             self._connected = False
+                            self._screen_asleep = False
                             self._actual_fps = 0.0
                             self._last_error = str(exc)
                         self._notify()
@@ -249,6 +278,11 @@ class VisualizerController:
                         lcd.set_brightness(req_brightness)
 
                     if not cfg.enabled:
+                        if screen_asleep:
+                            lcd.set_brightness(cfg.brightness)
+                            screen_asleep = False
+                            with self._lock:
+                                self._screen_asleep = False
                         if realtime_active:
                             lcd.set_realtime(False)
                             realtime_active = False
@@ -264,6 +298,8 @@ class VisualizerController:
                     next_keepalive = 0.0
                     last_frame_ts = time.monotonic()
                     next_frame_ts = last_frame_ts
+                    last_activity_ts = last_frame_ts
+                    sleep_enter_ts = 0.0
                     fps_window_start = last_frame_ts
                     fps_window_frames = 0
 
@@ -273,12 +309,10 @@ class VisualizerController:
                             req_b = self._pending_brightness
                             self._pending_brightness = None
                             audio_reconfig = self._pending_audio_reconfig
+                            user_wake_ts = self._user_wake_ts
 
                         if not cfg.enabled or audio_reconfig:
                             break
-
-                        if req_b is not None:
-                            lcd.set_brightness(req_b)
 
                         if audio is not None:
                             audio.gain = cfg.gain
@@ -291,14 +325,68 @@ class VisualizerController:
                             realtime_active = True
                             next_keepalive = time.monotonic() + KEEPALIVE_INTERVAL
 
+                        has_sound = (audio is not None) and audio.has_recent_sound(0.2)
+
+                        # Silence auto-off sleep state
+                        if screen_asleep:
+                            should_wake = (
+                                cfg.silence_off_sec <= 0.0
+                                or has_sound
+                                or user_wake_ts > sleep_enter_ts
+                            )
+                            if not should_wake:
+                                self._wake_event.wait(0.03)
+                                self._wake_event.clear()
+                                continue
+
+                            # Wake immediately: push fresh frame first, then restore backlight
+                            screen_asleep = False
+                            last_activity_ts = now
+                            last_frame_ts = now
+                            next_frame_ts = now
+                            fps_window_start = now
+                            fps_window_frames = 0
+
+                            levels = (
+                                audio.get_bands(dt=frame_interval)
+                                if audio is not None
+                                else np.zeros(cfg.bars, dtype=np.float32)
+                            )
+                            jpg = render_frame(levels, style=cfg.style, rotate=cfg.rotate)
+                            lcd.send_jpeg_frame(jpg)
+                            lcd.set_brightness(cfg.brightness)
+                            with self._lock:
+                                self._screen_asleep = False
+                            self._notify()
+                            continue
+
+                        if req_b is not None:
+                            lcd.set_brightness(req_b)
+
                         dt = max(1e-3, min(0.1, now - last_frame_ts))
                         last_frame_ts = now
 
                         if audio is not None:
                             levels = audio.get_bands(dt=dt)
                         else:
-                            import numpy as np
                             levels = np.zeros(cfg.bars, dtype=np.float32)
+
+                        if has_sound or float(np.max(levels)) > 0.0 or user_wake_ts > last_activity_ts:
+                            last_activity_ts = now
+                        elif (
+                            cfg.silence_off_sec > 0.0
+                            and (now - last_activity_ts) >= cfg.silence_off_sec
+                        ):
+                            # Smoothly go dark: black frame + backlight off (0%)
+                            lcd.send_jpeg_frame(render_black_frame())
+                            lcd.set_brightness(0)
+                            screen_asleep = True
+                            sleep_enter_ts = now
+                            with self._lock:
+                                self._screen_asleep = True
+                                self._actual_fps = 0.0
+                            self._notify()
+                            continue
 
                         jpg = render_frame(
                             levels,
@@ -324,6 +412,7 @@ class VisualizerController:
 
                 except Exception as exc:
                     realtime_active = False
+                    screen_asleep = False
                     if lcd is not None:
                         try:
                             lcd.close()
@@ -332,12 +421,18 @@ class VisualizerController:
                         lcd = None
                     with self._lock:
                         self._connected = False
+                        self._screen_asleep = False
                         self._actual_fps = 0.0
                         self._last_error = str(exc)
                     self._notify()
                     self._stop_event.wait(2.0)
         finally:
             if lcd is not None:
+                try:
+                    if screen_asleep:
+                        lcd.set_brightness(self.get_config().brightness)
+                except Exception:
+                    pass
                 try:
                     if realtime_active:
                         lcd.set_realtime(False)
